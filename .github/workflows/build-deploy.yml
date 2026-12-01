@@ -7,8 +7,8 @@
 # The static site is fully self-contained in explorer/dist/ (no network needed at
 # runtime), so GitHub Pages can serve it directly.
 #
-#   * push to main / manual run  -> build + test + deploy to Pages
-#   * pull_request               -> build + test only (no deploy)
+#   * push to main / manual run / dyno dispatch -> build + test + deploy to Pages
+#   * pull_request                              -> build + test only (no deploy)
 
 name: Build & deploy
 
@@ -18,9 +18,11 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch: # manual rebuild from the Actions tab
+  repository_dispatch:
+    types: [dyno-tested]
 
 permissions:
-  contents: read
+  contents: write
   pages: write
   id-token: write
 
@@ -46,6 +48,24 @@ jobs:
         with:
           submodules: recursive
           fetch-depth: 0
+
+      - name: Update dyno submodule
+        if: github.event_name == 'repository_dispatch'
+        env:
+          DYNO_SHA: ${{ github.event.client_payload.sha }}
+        run: |
+          if [[ ! "$DYNO_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "invalid dyno SHA: $DYNO_SHA"
+            exit 1
+          fi
+          current=$(git rev-parse HEAD:dyno)
+          git -C dyno fetch origin main
+          if ! git -C dyno merge-base --is-ancestor "$current" "$DYNO_SHA"; then
+            echo "dyno SHA $DYNO_SHA is not a descendant of pinned $current"
+            exit 1
+          fi
+          git -C dyno checkout "$DYNO_SHA"
+          git -C dyno submodule update --init --recursive
 
       # ---- 2. Node for the frontend bundle + test runners -----------------------
       - name: Set up Node
@@ -97,6 +117,21 @@ jobs:
       - name: Smoke-test techmap
         run: node tools/compile-test.mjs
 
+      - name: Commit dyno bump
+        if: github.event_name == 'repository_dispatch'
+        env:
+          DYNO_SHA: ${{ github.event.client_payload.sha }}
+        run: |
+          git add dyno
+          if git diff --cached --quiet; then
+            echo "dyno already pinned at $DYNO_SHA"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "bump dyno to $DYNO_SHA"
+          git push origin HEAD:main
+
       # ---- 8. Upload the self-contained site for GitHub Pages --------------------
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
@@ -105,7 +140,7 @@ jobs:
           retention-days: 3
 
   deploy:
-    # Only deploy on main pushes and manual runs, never on PRs.
+    # Only deploy on non-PR runs, including dyno dispatches.
     if: github.event_name != 'pull_request'
     needs: build
     runs-on: ubuntu-latest
