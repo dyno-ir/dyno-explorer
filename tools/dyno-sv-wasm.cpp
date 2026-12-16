@@ -2,8 +2,8 @@
 // C ABI; all input/flow files live in the Emscripten MEMFS.
 #include "DumpDotPass.h"
 #include "ParseVerilogPass.h"
-#include "aig/AIGContext.h"
-#include "aig/PrintParse.h"
+#include "logic/LogicContext.h"
+#include "logic/PrintParse.h"
 #include "dyno/CFG.h"
 #include "dyno/Context.h"
 #include "dyno/DeepCopy.h"
@@ -42,13 +42,13 @@
 #include <string>
 using namespace dyno;
 
-using ScriptParser = Parser<CoreDialectParser, MetaDialectParser, OpDialectParser, HWDialectParser, AIGDialectParser>;
+using ScriptParser = Parser<CoreDialectParser, MetaDialectParser, OpDialectParser, HWDialectParser, LogicDialectParser>;
 using TestParser = Parser<CoreDialectParser, MetaDialectParser, TypeDialectParser, OpDialectParser, HWDialectParser,
-                          AIGDialectParser, TestDialectParser>;
+                          LogicDialectParser, TestDialectParser>;
 
 class TestPrinter
     : public ContextPrinterWrapper<CoreDialectPrinter, MetaDialectPrinter, TypeDialectPrinter, OpDialectPrinter,
-                                   HWDialectPrinter, AIGDialectPrinter, TestDialectPrinter>
+                                   HWDialectPrinter, LogicDialectPrinter, TestDialectPrinter>
 {
   public:
     TestPrinter(Context& ctx, std::ostream& os) : ContextPrinterWrapper(ctx, os)
@@ -107,7 +107,7 @@ static void setupContext(FatContext& ctx, SymbolStore& symbols, bool test)
     ctx.add<HWDialectContext>();
     ctx.add<CoreDialectContext>();
     ctx.add<OpDialectContext>();
-    ctx.add<AIGDialectContext>();
+    ctx.add<LogicDialectContext>();
     ctx.add<TypeDialectContext>();
     ctx.getCtx<TypeDialectContext>().baseTypeNames.registerDialect(DIALECT_HW, hw::hwTypeDialectTypeNames);
     ctx.getPassRegistry().registerPass<ParseVerilogPass>();
