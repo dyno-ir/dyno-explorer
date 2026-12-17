@@ -898,10 +898,12 @@ class UI {
     this.ws = workspace;
     this.output = output;
     this.handlers = handlers;
-    this.elements = { editorArea: $("editor-area"), runBtn: $("run-btn"), modeSelect: $("mode-select"), status: $("status"), errorbar: $("errorbar"), extraArgs: $("extra-args") };
+    this.elements = { editorArea: $("editor-area"), runBtn: $("run-btn"), modeSelect: $("mode-select"), status: $("status"), errorbar: $("errorbar"), extraArgs: $("extra-args"), shareBtn: $("share-btn") };
+    this.errorMessage = null;
 
     this.openMenu = null;
     this.elements.runBtn.addEventListener("click", () => this.handlers.run());
+    this.elements.shareBtn.addEventListener("click", () => this.handlers.share());
     this.elements.modeSelect.addEventListener("change", () => this.handlers.mode(this.elements.modeSelect.value));
     document.addEventListener("click", (e) => {
       if (this.openMenu && !this.openMenu.contains(e.target) && !e.target.closest("[data-add]")) {
@@ -984,10 +986,12 @@ class UI {
     this.elements.status.className = cls ? "status " + cls : "status";
   }
   showError(msg) {
+    this.errorMessage = String(msg);
     this.elements.errorbar.style.display = "block";
     this.elements.errorbar.innerHTML = '<div class="err-title">Error</div>' + esc(msg).replace(/\n/g, "<br>");
   }
   hideError() {
+    this.errorMessage = null;
     this.elements.errorbar.style.display = "none";
     this.elements.errorbar.textContent = "";
   }
@@ -1130,6 +1134,9 @@ const ws = new Workspace();
 const output = new Output(ws.outputTab);
 const consoleUI = new Console();
 const runner = new Runner((stream, text) => consoleUI.append(stream, text));
+const loadedAssets = new Map();
+const SHARE_ASSETS = new Set([LIBERTY_FILE, MEMORY_FILE]);
+const TAB_ROLES = new Set(["design", "liberty", "memory", "flow", "test"]);
 let ui;
 let flowSource = "";
 let memoryModelFlow = "";
@@ -1225,6 +1232,8 @@ async function applyMode(mode) {
     }
     if (mode === "sv-parsed") {
       const [liberty, memory] = await Promise.all([fetchText(LIBERTY_FILE), fetchText(MEMORY_FILE)]);
+      loadedAssets.set(LIBERTY_FILE, liberty);
+      loadedAssets.set(MEMORY_FILE, memory);
       if (!ws.tabs.some((tab) => tab.role === "liberty")) ws.createTab(LIBERTY_FILE, liberty, "liberty", "plaintext");
       if (!ws.tabs.some((tab) => tab.role === "memory")) ws.createTab(MEMORY_FILE, memory, "memory", "verilog");
     } else removeTabs((tab) => tab.role === "liberty" || tab.role === "memory");
@@ -1342,6 +1351,7 @@ function showStage(name) {
 }
 const handlers = {
   run: runCompile,
+  share: () => shareToClipboard(ui.elements.shareBtn),
   mode: async (mode) => {
     ui.setStatus("switching mode…");
     try {
@@ -1469,7 +1479,226 @@ window.__dyno = {
   forwardLine: (line) => output.forwardLine(line),
   reversePosition: (line, column) => output.reversePosition(line, column, ws.activeGroup && !ws.activeGroup.output ? ws.activeGroup.active : null, resolveTab),
   graph: { renderDot: async (text) => renderDotGraph(text), get mode() { return ws.outputGroup?.graph?.visible ?? false; }, get graphable() { return output.isGraphStage(); } },
+  getShareLink: () => buildShareLink(),
+  captureShareState: () => captureShareState(),
 };
+function bytesToBase64Url(bytes) {
+  let binary = "";
+  const chunk = 0x2000;
+  for (let i = 0; i < bytes.length; i += chunk) binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+function base64UrlToBytes(text) {
+  const normalized = String(text).trim().replace(/ /g, "+").replace(/-/g, "+").replace(/_/g, "/").replace(/=+$/, "");
+  const binary = atob(normalized + "=".repeat((4 - (normalized.length % 4)) % 4));
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+async function compressText(text) {
+  const stream = new Blob([new TextEncoder().encode(text)]).stream().pipeThrough(new CompressionStream("gzip"));
+  return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+async function decompressText(bytes) {
+  const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
+  return new Response(stream).text();
+}
+async function encodeShareState(state) {
+  return bytesToBase64Url(await compressText(JSON.stringify(state)));
+}
+async function decodeShareState(token) {
+  const state = JSON.parse(await decompressText(base64UrlToBytes(token)));
+  if (!state || typeof state !== "object" || state.version !== 1) throw new Error("unsupported share format");
+  return state;
+}
+function shareTokenFromUrl() {
+  const url = new URL(window.location.href);
+  for (const key of ["share", "state"]) {
+    const value = url.searchParams.get(key);
+    if (value) return value;
+  }
+  const hash = url.hash.startsWith("#") ? url.hash.slice(1) : url.hash;
+  if (!hash) return null;
+  const params = new URLSearchParams(hash);
+  for (const key of ["share", "state"]) {
+    const value = params.get(key);
+    if (value) return value;
+  }
+  return /^[A-Za-z0-9+/_=-]+$/.test(hash) ? hash : null;
+}
+function buildShareUrl(token) {
+  const url = new URL(window.location.href);
+  url.hash = "";
+  url.search = "";
+  return url.href + "#share=" + token;
+}
+function shareTabEntry(tab) {
+  const content = tab.model.getValue();
+  const entry = { id: tab.id, name: tab.name, role: tab.role };
+  if (SHARE_ASSETS.has(tab.name) && loadedAssets.get(tab.name) === content) entry.asset = tab.name;
+  else entry.content = content;
+  if (tab.role === "flow") entry.edited = !!tab.edited;
+  return entry;
+}
+function shareGroupEntry(group) {
+  return { id: group.id, output: group.output, tabs: group.tabs.map((tab) => tab.id), active: group.active ? group.active.id : null };
+}
+function shareOutputState() {
+  const stageText = output.text();
+  const text = output.model.getValue();
+  const state = {
+    stages: output.stages.map((stage) => ({ name: stage.name, text: stage.text })),
+    stage: output.stage,
+    userPicked: output.userPicked,
+    showLocs: output.showLocs,
+    language: output.model.getLanguageId(),
+  };
+  if (text !== stageText) state.text = text;
+  return state;
+}
+function captureShareState() {
+  return {
+    version: 1,
+    mode: ui.elements.modeSelect.value,
+    extraArgs: ui.elements.extraArgs.value,
+    tabs: ws.tabs.map(shareTabEntry),
+    groups: [...ws.groupMap.values()].map(shareGroupEntry),
+    layout: JSON.parse(JSON.stringify(ws.layout)),
+    activeGroupId: ws.activeGroup ? ws.activeGroup.id : null,
+    output: shareOutputState(),
+    console: {
+      lines: consoleUI.state.lines.map((line) => ({ stream: line.stream, text: line.text })),
+      open: consoleUI.open,
+      width: consoleUI.el.style.width || null,
+    },
+    status: { text: ui.elements.status.textContent, className: ui.elements.status.className },
+    error: ui.errorMessage,
+  };
+}
+async function buildShareLink() {
+  return buildShareUrl(await encodeShareState(captureShareState()));
+}
+async function copyText(text) {
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return;
+    } catch {}
+  }
+  const area = document.createElement("textarea");
+  area.value = text;
+  area.setAttribute("readonly", "");
+  area.style.position = "fixed";
+  area.style.opacity = "0";
+  document.body.appendChild(area);
+  area.focus();
+  area.select();
+  const copied = document.execCommand("copy");
+  area.remove();
+  if (!copied) throw new Error("clipboard unavailable");
+}
+let shareResetTimer = null;
+async function shareToClipboard(button) {
+  try {
+    await copyText(await buildShareLink());
+    button.textContent = "Copied";
+    button.classList.add("copied");
+    clearTimeout(shareResetTimer);
+    shareResetTimer = setTimeout(() => {
+      button.textContent = "Share";
+      button.classList.remove("copied");
+    }, 1500);
+  } catch (e) {
+    ui.showError("Failed to copy share link: " + ((e && e.message) || e));
+  }
+}
+async function restoreShareState(state) {
+  const savedTabs = Array.isArray(state.tabs) ? state.tabs : [];
+  const contents = await Promise.all(
+    savedTabs.map(async (entry) => {
+      if (SHARE_ASSETS.has(entry.asset)) {
+        const content = await fetchText(entry.asset);
+        loadedAssets.set(entry.asset, content);
+        return content;
+      }
+      return typeof entry.content === "string" ? entry.content : "";
+    }),
+  );
+  for (const group of ws.groupMap.values()) group.editor?.dispose();
+  for (const tab of ws.tabs) tab.model.dispose();
+  ws.tabs = [];
+  ws.byName.clear();
+  ws.byId.clear();
+  ws.byId.set(ws.outputTab.id, ws.outputTab);
+  ws.groupMap.clear();
+  ws.tabSeq = 0;
+  ws.groupSeq = 0;
+  ws.outputTab.model.setValue("");
+  const modes = [...ui.elements.modeSelect.options].map((option) => option.value);
+  currentMode = modes.includes(state.mode) ? state.mode : modes[0];
+  ui.elements.modeSelect.value = currentMode;
+  ui.elements.extraArgs.value = typeof state.extraArgs === "string" ? state.extraArgs : "";
+  for (let i = 0; i < savedTabs.length; i++) {
+    const saved = savedTabs[i];
+    const role = TAB_ROLES.has(saved.role) ? saved.role : "design";
+    const tab = ws.createTab(typeof saved.name === "string" ? saved.name : "file", contents[i], role, languageForRole(role, currentMode));
+    if (Number.isInteger(saved.id) && saved.id > 0 && !ws.byId.has(saved.id)) {
+      ws.byId.delete(tab.id);
+      tab.id = saved.id;
+      ws.byId.set(tab.id, tab);
+      ws.tabSeq = Math.max(ws.tabSeq, tab.id);
+    }
+    tab.edited = !!saved.edited;
+  }
+  const resolveShareTab = (id) => (id === "output" ? ws.outputTab : ws.findTabById(id));
+  const savedGroups = Array.isArray(state.groups) ? [...state.groups] : [];
+  savedGroups.sort((a, b) => (Number(a.id) || 0) - (Number(b.id) || 0));
+  let outputGroup = null;
+  for (const saved of savedGroups) {
+    const tabs = (Array.isArray(saved.tabs) ? saved.tabs : []).map(resolveShareTab).filter(Boolean);
+    const active = resolveShareTab(saved.active);
+    const group = ws.makeGroup(!!saved.output, tabs, active && tabs.includes(active) ? active : tabs[0] ?? null);
+    if (Number.isInteger(saved.id) && saved.id > 0 && !ws.groupMap.has(saved.id)) {
+      ws.groupMap.delete(group.id);
+      group.id = saved.id;
+      ws.groupMap.set(group.id, group);
+      ws.groupSeq = Math.max(ws.groupSeq, group.id);
+    }
+    if (group.output) outputGroup = group;
+  }
+  if (!outputGroup) outputGroup = ws.makeGroup(true, [ws.outputTab], ws.outputTab);
+  ws.outputGroup = outputGroup;
+  ws.inputGroup = [...ws.groupMap.values()].find((group) => !group.output) || ws.outputGroup;
+  ws.activeGroup = ws.groupMap.get(state.activeGroupId) || ws.groupMap.get(Number(state.activeGroupId)) || ws.inputGroup;
+  ws.layout = state.layout && typeof state.layout === "object" ? JSON.parse(JSON.stringify(state.layout)) : ws.split("row", [ws.node(ws.inputGroup), ws.node(ws.outputGroup)]);
+  const savedOutput = state.output || {};
+  output.stages = (Array.isArray(savedOutput.stages) ? savedOutput.stages : []).map((stage) => ({ name: String(stage.name ?? ""), text: String(stage.text ?? "") }));
+  output.stage = String(savedOutput.stage ?? "");
+  output.userPicked = !!savedOutput.userPicked;
+  output.applyStage();
+  if (typeof savedOutput.text === "string") output.setValue(savedOutput.text);
+  output.setShowLocs(!!savedOutput.showLocs);
+  const savedConsole = state.console || {};
+  const lines = (Array.isArray(savedConsole.lines) ? savedConsole.lines : []).map((line) => ({
+    stream: line.stream === "stderr" ? "stderr" : "stdout",
+    text: String(line.text ?? ""),
+  }));
+  const stdout = lines.filter((line) => line.stream === "stdout").map((line) => line.text).join("\n");
+  const stderr = lines.filter((line) => line.stream === "stderr").map((line) => line.text).join("\n");
+  consoleUI.setState(stdout, stderr, lines, false);
+  consoleUI.setOpen(!!savedConsole.open);
+  consoleUI.el.style.width = savedConsole.width || "";
+  updateDiagnostics(parseDiagnostics(stderr, resolveTab));
+  const savedStatus = state.status || {};
+  ui.elements.status.textContent = typeof savedStatus.text === "string" ? savedStatus.text : "";
+  ui.elements.status.className = typeof savedStatus.className === "string" ? savedStatus.className : "status";
+  if (state.error != null) ui.showError(String(state.error));
+  else ui.hideError();
+  ui.renderLayout();
+  ui.setStages(output.stages, output.stage);
+  if (ws.outputGroup.showLocsCheck) ws.outputGroup.showLocsCheck.checked = output.showLocs;
+  if (typeof savedOutput.language === "string") monaco.editor.setModelLanguage(output.model, savedOutput.language);
+}
 function downloadOutput() {
   if (!output.stage) return;
   const blob = new Blob([output.text()], { type: "text/plain" });
@@ -1496,6 +1725,17 @@ window.addEventListener("keydown", (e) => {
 async function boot() {
   try {
     await loadFlowSource();
+    const token = shareTokenFromUrl();
+    if (token) {
+      let shared = null;
+      try {
+        shared = await decodeShareState(token);
+      } catch {}
+      if (shared) {
+        await restoreShareState(shared);
+        return;
+      }
+    }
     await applyMode(ui.elements.modeSelect.value);
     runCompile();
   } catch (e) {

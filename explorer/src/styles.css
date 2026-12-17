@@ -171,6 +171,8 @@ html, body {
 .c-line { white-space: pre-wrap; word-break: break-word; }
 #console-btn.has-output { color: var(--accent); border-color: var(--accent); }
 #console-btn.has-error { color: var(--error); border-color: var(--error); }
+#share-btn { width: 76px; padding-left: 0; padding-right: 0; text-align: center; }
+#share-btn.copied { color: var(--ok); border-color: var(--ok); }
 
 
 .splitter {
